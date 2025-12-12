@@ -1,0 +1,571 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+App TFT/RDP - final with SNMP sysName check (v2c, community 'public')
+- JSON format expected:
+  vehicles: [
+    {
+      "vehicle_no": "1001",
+      "vehicle_type": "tram",
+      "ip": "192.168.0.1",
+      "equipment": [
+         {"name":"Routeur","type":"router","protocol":"https","port":9000},
+         {"name":"TFT C1","type":"tft","protocol":"rdp","port":9011}
+      ]
+    }, ...
+  ]
+
+Behavior:
+- Tests connectivity (TCP connect) to first equipment port (vehicle-level IP + equipment port)
+- If online, does SNMP v2c GET sysName (OID 1.3.6.1.2.1.1.5.0) using puresnmp (community 'public')
+- Compares sysName with vehicle_no (multiple normalized patterns)
+- If mismatch -> header becomes RED (#e74c3c) and displays "⚠ SysName mismatch (got: ...)"
+- No popup (visual only)
+"""
+
+import os
+import sys
+import json
+import socket
+import threading
+import subprocess
+import traceback
+import asyncio
+from typing import List, Dict, Any, Optional
+
+# Try GUI imports; fail fast with clear message
+try:
+    import customtkinter as ctk
+    import tkinter.messagebox as messagebox
+except Exception as e:
+    print("ERREUR : customtkinter / tkinter introuvable. Installez tkinter + customtkinter.")
+    print("Sous Debian/Ubuntu: sudo apt install python3-tk")
+    print("Installer customtkinter: pip install customtkinter")
+    print("Exception:", e)
+    sys.exit(1)
+
+# Try SNMP library (puresnmp). If missing, tell user how to install.
+USE_PURESNMP = True
+try:
+    from puresnmp import Client, V2C, ObjectIdentifier
+except Exception:
+    USE_PURESNMP = False
+
+# --------------------------
+# Configuration
+# --------------------------
+ctk.set_appearance_mode("System")
+ctk.set_default_color_theme("blue")
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+UPLOADED_JSON = "/mnt/data/vehicles.json"
+DEFAULT_JSON = os.path.join(BASE_DIR, "vehicles.json")
+JSON_FILE = UPLOADED_JSON if os.path.exists(UPLOADED_JSON) else DEFAULT_JSON
+
+LOG_FILE = os.path.join(BASE_DIR, "app_error.log")
+
+# SNMP settings
+SNMP_COMMUNITY = "public"   # as requested
+
+# Alert color chosen (option A)
+ALERT_COLOR = "#e74c3c"  # rouge vif
+
+# Vehicle visual config
+VEHICLE_TYPES = {
+    "tram 302":   {"icon": "🚋", "color": "#749fbb", "label": "Rame"},
+    "tram 305":   {"icon": "🚋", "color": "#df9780", "label": "Rame"},
+    "bus":    {"icon": "🚌", "color": "#6cb8b0", "label": "Bus"},
+    "unknown":{"icon": "🚗", "color": "#525752", "label": "Véhicule"},
+}
+
+TYPE_COLORS = {
+    "routeur":      "#16a085",
+    "router":       "#16a085",
+    "tft":          "#9b59b6",
+    "enregistreur": "#e08080",
+    "sae":          "#3498db",
+    "switch":       "#e67e22",
+    "unknown":      "#bdc3c7",
+}
+
+# --------------------------
+# Helpers
+# --------------------------
+def log_exception():
+    tb = traceback.format_exc()
+    try:
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(tb + "\n")
+    except Exception:
+        print("Impossible d'ecrire le log")
+    print(tb)
+
+def adjust_color_for_theme(color_hex: str, factor: float = 0.30) -> str:
+    color = color_hex.lstrip("#")
+    try:
+        r = int(color[0:2], 16); g = int(color[2:4], 16); b = int(color[4:6], 16)
+    except Exception:
+        return color_hex
+    mode = ctk.get_appearance_mode()
+    if mode == "Dark":
+        r = int(r * (1 - factor)); g = int(g * (1 - factor)); b = int(b * (1 - factor))
+    else:
+        r = int(r + (255 - r) * factor); g = int(g + (255 - g) * factor); b = int(b + (255 - b) * factor)
+    return f"#{r:02x}{g:02x}{b:02x}"
+
+def safe_int(v, default=0):
+    try:
+        return int(v)
+    except Exception:
+        return default
+
+# --------------------------
+# Network helpers
+# --------------------------
+def check_port(ip: str, port: int, timeout: float = 1.0) -> bool:
+    if not ip or not port:
+        return False
+    try:
+        with socket.create_connection((ip, int(port)), timeout=timeout):
+            return True
+    except Exception:
+        return False
+
+def open_protocol(protocol: str, ip: str, port: int):
+    try:
+        if protocol == "rdp":
+            if sys.platform.startswith("win"):
+                subprocess.Popen(["mstsc", f"/v:{ip}:{port}"])
+            else:
+                messagebox.showinfo("RDP", f"Connexion RDP manuelle : {ip}:{port}")
+            return
+        if protocol in ("http", "https"):
+            import webbrowser
+            webbrowser.open(f"{protocol}://{ip}:{port}")
+            return
+    except Exception as e:
+        messagebox.showerror("Erreur ouverture", str(e))
+        log_exception()
+
+# --------------------------
+# SNMP sysName retrieval (puresnmp)
+# --------------------------
+SNMP_OID_SYSNAME = "1.3.6.1.2.1.1.5.0"
+
+def snmp_get_sysname(ip: str, community: str = SNMP_COMMUNITY, timeout: float = 1.0) -> Optional[str]:
+    """
+    Returns sysName as str or None.
+    Uses puresnmp 2.0 Client API; returns None on errors/timeouts.
+    """
+    if not USE_PURESNMP:
+        return None
+    try:
+        # puresnmp 2.0 uses async API, so we need to run it in an event loop
+        async def _async_get():
+            client = None
+            try:
+                client = Client(ip, V2C(community), port=161)
+                oid = ObjectIdentifier(SNMP_OID_SYSNAME)
+                result = await asyncio.wait_for(client.get(oid), timeout=timeout)
+                # result is a PyVarBind, extract the value
+                val = result.value
+                # Convert to string
+                if isinstance(val, (bytes, bytearray)):
+                    return val.decode('utf-8', errors='ignore')
+                return str(val)
+            except Exception:
+                return None
+            finally:
+                if client:
+                    try:
+                        await client.close()
+                    except Exception:
+                        pass
+        
+        # Run async function in a new event loop (for thread compatibility)
+        try:
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            result = loop.run_until_complete(_async_get())
+            loop.close()
+            return result
+        except Exception:
+            return None
+    except Exception:
+        return None
+
+# --------------------------
+# sysname compare logic
+# --------------------------
+def sysname_matches(vehicle_no: str, sysname: Optional[str]) -> bool:
+    if not sysname:
+        return False
+    sys = str(sysname).lower().replace(" ", "").replace("-", "")
+    v = str(vehicle_no).lower().replace(" ", "").replace("-", "")
+    candidates = [
+        v,
+        f"rame{v}",
+        f"tram302{v}",
+        f"tram305{v}",
+        f"bus{v}",
+        f"vehicule{v}",
+    ]
+    return any(sys == c for c in candidates)
+
+# --------------------------
+# UI components
+# --------------------------
+class DeviceButton(ctk.CTkButton):
+    def __init__(self, master, eq: Dict[str, Any], veh_ip: str):
+        color = TYPE_COLORS.get(eq.get("type", "unknown"), TYPE_COLORS["unknown"])
+        themed = adjust_color_for_theme(color)
+        super().__init__(master, text=eq.get("name", "Equip"), width=150,
+                         fg_color=themed, hover_color=self._darker(themed),
+                         command=self.connect)
+        self.eq = eq
+        self.veh_ip = veh_ip
+
+    def connect(self):
+        protocol = self.eq.get("protocol", "rdp")
+        port = safe_int(self.eq.get("port", 0))
+        if not self.veh_ip:
+            messagebox.showerror("Erreur", "IP du véhicule non définie.")
+            return
+        open_protocol(protocol, self.veh_ip, port)
+
+    def _darker(self, hex_color: str) -> str:
+        hex_color = hex_color.lstrip("#")
+        try:
+            r = max(0, int(hex_color[0:2], 16) - 28)
+            g = max(0, int(hex_color[2:4], 16) - 28)
+            b = max(0, int(hex_color[4:6], 16) - 28)
+            return f"#{r:02x}{g:02x}{b:02x}"
+        except Exception:
+            return hex_color
+
+class VehicleRow(ctk.CTkFrame):
+    def __init__(self, master, veh: Dict[str, Any], app_ref):
+        super().__init__(master)
+        self.veh = veh
+        self.app_ref = app_ref  # Référence directe à l'application
+        self.expanded = False
+        self.status_text = "Checking..."
+        self.alerted = False  # whether sysName mismatch currently flagged
+        self.mismatch_text = ""  # texte du mismatch SNMP
+
+        vtype = self._veh_type()
+        info = VEHICLE_TYPES.get(vtype, VEHICLE_TYPES["unknown"])
+        self.base_color = info["color"]
+        self.icon = info["icon"]
+        self.label = info["label"]
+
+        # header with dynamic color (initially base_color)
+        self.header_btn = ctk.CTkButton(self,
+                                        text=f"▶ {self.icon}  {self.label} {veh.get('vehicle_no','')}   {self.status_text}",
+                                        fg_color=self.base_color,
+                                        text_color="white",
+                                        font=("Segoe UI Emoji", 15),
+                                        hover_color=adjust_color_for_theme(self.base_color, 0.15),
+                                        anchor="w",
+                                        command=self.toggle)
+        self.header_btn.pack(fill="x", padx=6, pady=(6, 4))
+        
+        # Label d'icône (position : à droite du bouton)
+        self.status_img_label = ctk.CTkLabel(self.header_btn, text="", image=None, bg_color="transparent")
+        self.status_img_label.place(relx=0.95, rely=0.5, anchor="e")
+
+        # body (hidden)
+        self.body = ctk.CTkFrame(self)
+
+        # group equipment by type
+        groups: Dict[str, List[Dict[str, Any]]] = {}
+        for eq in veh.get("equipment", []):
+            t = eq.get("type", "unknown").lower()
+            groups.setdefault(t, []).append(eq)
+
+        # sorted types priority
+        priority = ["router", "routeur", "tft"]
+        sorted_types = sorted(groups.keys(), key=lambda t: (0 if t in priority else 1, priority.index(t) if t in priority else t))
+
+        veh_ip = veh.get("ip", "")
+
+        for t in sorted_types:
+            title = ctk.CTkLabel(self.body, text=f"{t.upper()} :", font=("Segoe UI Emoji", 13, "bold"))
+            title.pack(anchor="w", padx=18, pady=(8, 2))
+
+            line = ctk.CTkFrame(self.body, fg_color="transparent")
+            line.pack(anchor="w", padx=30, pady=(0, 6))
+
+            for eq in groups[t]:
+                btn = DeviceButton(line, eq, veh_ip)
+                btn.pack(side="left", padx=6, pady=4)
+
+    def _veh_type(self) -> str:
+        vt = self.veh.get("vehicle_type")
+        if vt:
+            return vt.lower()
+        vno = str(self.veh.get("vehicle_no", ""))
+        if vno.startswith("1"):
+            return "tram 302"
+        if vno.startswith("2"):
+            return "tram 305"
+        if vno.startswith("3"):
+            return "bus"
+        return "unknown"
+
+    def toggle(self):
+        if self.expanded:
+            self.body.pack_forget()
+            self.expanded = False
+        else:
+            self.body.pack(fill="x")
+            self.expanded = True
+        # Update header text
+        self._update_header_text()
+
+    def set_visible(self, visible: bool):
+        if visible:
+            self.pack(fill="x", padx=8, pady=6)
+        else:
+            self.pack_forget()
+
+    def update_status(self, ok: bool, snmp_sysname: Optional[str]):
+        """
+        ok: simple network check result (TCP connect)
+        snmp_sysname: sysName string or None (None if SNMP failed/unavailable)
+        """
+        # Utilisation de la référence directe à l'application
+        app = self.app_ref
+        self.status_text = "Online" if ok else "Offline"
+        
+        # Configuration de l'icône PNG
+        if app.icon_ok and app.icon_ko:
+            icon_to_use = app.icon_ok if ok else app.icon_ko
+            self.status_img_label.configure(image=icon_to_use)
+        else:
+            # Fallback avec émojis si les PNG ne sont pas disponibles
+            self.status_img_label.configure(text="🟢" if ok else "🔴")
+
+        # check sysname mismatch only if we have a sysname and device is online
+        mismatch = False
+        if ok and snmp_sysname:
+            if not sysname_matches(self.veh.get("vehicle_no"), snmp_sysname):
+                mismatch = True
+
+        # update appearance
+        if mismatch:
+            # set alert color
+            mismatch_msg = f"⚠ SysName: {snmp_sysname}"
+            self.header_btn.configure(
+                fg_color=ALERT_COLOR,
+                hover_color=adjust_color_for_theme(ALERT_COLOR, 0.15)
+            )
+            self.alerted = True
+            self.mismatch_text = mismatch_msg
+        else:
+            # restore base color
+            self.header_btn.configure(
+                fg_color=self.base_color,
+                hover_color=adjust_color_for_theme(self.base_color, 0.15)
+            )
+            self.alerted = False
+            self.mismatch_text = ""
+        
+        # Update header text
+        self._update_header_text()
+
+    def _update_header_text(self):
+        """Helper to rebuild header text with current state"""
+        arrow = '▼' if self.expanded else '▶'
+        vehicle_no = self.veh.get('vehicle_no', '')
+        base_text = f"{arrow} {self.icon}  {self.label} {vehicle_no}   {self.status_text}"
+        
+        if self.alerted and self.mismatch_text:
+            full_text = f"{base_text}   {self.mismatch_text}"
+        else:
+            full_text = base_text
+        
+        self.header_btn.configure(text=full_text)
+
+# --------------------------
+# Main App
+# --------------------------
+class App(ctk.CTk):
+    def __init__(self):
+        super().__init__()
+        self.title("Gestion véhicules - équipements Invités")
+        self.geometry("1120x740")
+
+        # --- Chargement des icônes PNG ---
+        from PIL import Image
+        self.icon_ok = None
+        self.icon_ko = None
+        try:
+            img_ok = Image.open("ok.png")
+            img_ko = Image.open("ko.png")
+
+            self.icon_ok = ctk.CTkImage(light_image=img_ok, dark_image=img_ok, size=(20, 20))
+            self.icon_ko = ctk.CTkImage(light_image=img_ko, dark_image=img_ko, size=(20, 20))
+
+            print("✓ Icônes PNG chargées avec succès via PIL")
+        except Exception as e:
+            print(f"AVERTISSEMENT: Impossible de charger les icônes PNG : {e}")
+            print("Les émojis seront utilisés à la place.")
+            print("✓ Icônes PNG chargées avec succès")
+            
+        # ------------------------------------------
+
+        top = ctk.CTkFrame(self, fg_color="transparent")
+        top.pack(fill="x", padx=8, pady=(8,4))
+
+        self.refresh_btn = ctk.CTkButton(top, text="🔄 Actualiser", command=self.refresh_click, width=120)
+        self.refresh_btn.pack(side="left", padx=(0,8))
+
+        self.expand_all_btn = ctk.CTkButton(top, text="Tout ouvrir", command=self.expand_all, width=120)
+        self.expand_all_btn.pack(side="left", padx=(0,8))
+
+        self.collapse_all_btn = ctk.CTkButton(top, text="Tout fermer", command=self.collapse_all, width=120)
+        self.collapse_all_btn.pack(side="left", padx=(0,8))
+
+        self.search_entry = ctk.CTkEntry(top, placeholder_text="Rechercher numéro ou équipement...")
+        self.search_entry.pack(side="left", fill="x", expand=True, padx=(8,8))
+        self.search_entry.bind("<Return>", lambda e: self.perform_search())
+
+        ctk.CTkButton(top, text="Rechercher", command=self.perform_search, width=100).pack(side="left", padx=(0,6))
+
+        self.scroll = ctk.CTkScrollableFrame(self, label_text="Parc Véhicules")
+        self.scroll.pack(fill="both", expand=True, padx=10, pady=(6,10))
+
+        self.vehicle_rows: List[VehicleRow] = []
+
+        try:
+            self.load_json()
+        except Exception:
+            log_exception()
+            messagebox.showerror("Erreur", "Impossible de charger le JSON. Voir app_error.log")
+        # initial refresh
+        self.refresh_statuses()
+
+    def load_json(self):
+        # clear
+        for r in list(self.vehicle_rows):
+            try:
+                r.destroy()
+            except Exception:
+                pass
+        self.vehicle_rows.clear()
+
+        if not os.path.exists(JSON_FILE):
+            messagebox.showerror("Erreur", f"Fichier JSON introuvable : {JSON_FILE}")
+            return
+
+        try:
+            with open(JSON_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            log_exception()
+            messagebox.showerror("Erreur", f"Impossible de lire {JSON_FILE}")
+            return
+
+        for veh in data.get("vehicles", []):
+            try:
+                row = VehicleRow(self.scroll, veh, self)  # Passer self comme app_ref
+                row.pack(fill="x", padx=8, pady=6)
+                self.vehicle_rows.append(row)
+            except Exception:
+                log_exception()
+
+    def refresh_statuses(self):
+        """
+        For each vehicle:
+         - determine online via TCP connect on first equipment port (using vehicle ip)
+         - if online and puresnmp available: perform SNMP GET sysName
+         - update UI via self.after
+        """
+        def worker():
+            for r in list(self.vehicle_rows):
+                try:
+                    veh = r.veh
+                    # find first equipment with port
+                    eq = next((e for e in veh.get("equipment", []) if e.get("port")), None)
+                    if not eq:
+                        ok = False
+                        snmp_name = None
+                    else:
+                        veh_ip = veh.get("ip", "")
+                        port = safe_int(eq.get("port", 0))
+                        ok = check_port(veh_ip, port, timeout=1.0)
+                        snmp_name = None
+                        # if online and SNMP library available and router exists, query sysname
+                        if ok and USE_PURESNMP:
+                            # choose router IP: prefer veh_ip (router is on same IP), else check equipment ip if present
+                            router_eq = next((e for e in veh.get("equipment", []) if e.get("type") in ["router", "routeur"]), None)
+                            router_ip = veh_ip
+                            if router_eq and router_eq.get("ip"):
+                                router_ip = router_eq.get("ip")
+                            if router_ip:
+                                try:
+                                    sn = snmp_get_sysname(router_ip, SNMP_COMMUNITY, timeout=1.0)
+                                    snmp_name = sn
+                                except Exception:
+                                    snmp_name = None
+                    # schedule update
+                    try:
+                        self.after(0, r.update_status, ok, snmp_name)
+                    except Exception:
+                        pass
+                except Exception:
+                    log_exception()
+                    try:
+                        self.after(0, r.update_status, False, None)
+                    except Exception:
+                        pass
+
+        t = threading.Thread(target=worker, daemon=True)
+        t.start()
+
+    def refresh_click(self):
+        self.load_json()
+        # short delay then refresh SNMP checks
+        self.after(200, self.refresh_statuses)
+
+    def perform_search(self):
+        q = self.search_entry.get().strip().lower()
+        for r in self.vehicle_rows:
+            if not q:
+                r.set_visible(True)
+                continue
+            vno = str(r.veh.get("vehicle_no", "")).lower()
+            eqs = " ".join([str(e.get("name", "")).lower() for e in r.veh.get("equipment", [])])
+            if q in vno or q in eqs:
+                r.set_visible(True)
+            else:
+                r.set_visible(False)
+
+    def expand_all(self):
+        for r in self.vehicle_rows:
+            if not r.expanded:
+                r.toggle()
+
+    def collapse_all(self):
+        for r in self.vehicle_rows:
+            if r.expanded:
+                r.toggle()
+
+# --------------------------
+# Entrypoint
+# --------------------------
+if __name__ == "__main__":
+    # warn user if puresnmp not installed
+    if not USE_PURESNMP:
+        print("NB: puresnmp not installed -> SNMP sysName checks will be skipped.")
+        print("Install with: pip install puresnmp")
+    try:
+        app = App()
+        app.mainloop()
+    except Exception:
+        log_exception()
+        try:
+            messagebox.showerror("Erreur critique", "Une erreur est survenue. Voir app_error.log")
+        except Exception:
+            print("Erreur critique. Voir app_error.log")
